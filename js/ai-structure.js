@@ -55,6 +55,10 @@ function aiRenderLinesBlock(lines, nameMap) {
       flushBullets();
       return;
     }
+    if (/^([-*_])\1{2,}$/.test(trimmed)) {
+  flushBullets();
+  return;
+}
     const bulletMatch = trimmed.match(/^[-*•]\s+(.*)$/);
     if (bulletMatch) {
       bullets.push(aiApplyTokensAndInline(bulletMatch[1], nameMap));
@@ -155,6 +159,7 @@ async function aiCopyPlainText(rawText, nameMap, btnEl) {
     .replace(/^#{2,4}\s+(.*)$/gm, (_, t) => `\n${t.toUpperCase()}`)
     .replace(/\*\*(.*?)\*\*/g, '$1')
     .replace(/^[-*]\s+/gm, '• ')
+    .replace(/^\s*([-*_])\1{2,}\s*$/gm, '')
     .trim();
 
   Object.entries(nameMap || {}).forEach(([token, info]) => {
@@ -382,31 +387,58 @@ async function runOurTeamAiBriefing(forceRegenerate = false) {
   const angleCfg = TEAM_BRIEFING_ANGLES[angleKey];
 
   const nameMap = { '[T1]': (typeof cleanTeamName === 'function' ? cleanTeamName(ourTeam) : ourTeam) };
-  const anonymizedData = teamPlayers.map((p, idx) => {
-    const token = `[P${idx + 1}]`;
-    nameMap[token] = p.Player;
-    const mins = parseInt(p['Minutes played'] || p['Minutes Played'] || p['Minutes']) || 0;
+  const safeVal = (p, keys, dec = 2) => {
+  const v = typeof getSafeMetric === 'function' ? getSafeMetric(p, keys) : null;
+  return v !== null ? Number(v.toFixed(dec)) : 0;
+};
+
+const anonymizedData = teamPlayers.map((p, idx) => {
+  const token = `[P${idx + 1}]`;
+  nameMap[token] = p.Player;
+  const mins = parseInt(p['Minutes played'] || p['Minutes Played'] || p['Minutes']) || 0;
+  const posStr = String(p.ratingGroup || p.Position || '-');
+  const isGK = posStr.toUpperCase().includes('GK');
+
+  const base = {
+    id: token,
+    post: posStr,
+    vek: p.Age || null,
+    minuty: mins,
+    malyVzorekMinut: mins < 350,
+    rating: p.rating != null ? Number(p.rating.toFixed(1)) : null,
+    ratingPoznamka: mins < 300 ? 'pod 300 min — rating se záměrně nepočítá' : null
+  };
+
+  if (isGK) {
+    let prev = safeVal(p, ['Prevented goals per 90_GK', 'Prevented goals per 90'], 2);
+    if (Math.abs(prev) > 10) prev = Number((prev / 1000).toFixed(2));
     return {
-      id: token,
-      post: p.ratingGroup || p.Position || '-',
-      vek: p.Age || null,
-      minuty: mins,
-      malyVzorekMinut: mins < 350,
-      rating: p.rating != null ? Number(p.rating.toFixed(1)) : null,
-      ratingPoznamka: mins < 300 ? 'pod 300 min — rating se záměrně nepočítá' : null,
-      goly: Number(p['Goals'] || 0),
-      xG90: Number(p['xG per 90'] || 0),
-      xA90: Number(p['xA per 90'] || 0),
-      vapno90: Number(p['Touches in box per 90'] || 0),
-      progrPrihr90: Number(p['Progressive passes per 90'] || 0),
-      finTretina90: Number(p['Passes to final third per 90'] || 0),
-      vyvezeni90: Number(p['Progressive runs per 90'] || 0),
-      prihrPct: Number(p['Accurate passes %'] || 0),
-      obrSoubojePct: Number(p['Defensive duels won %'] || 0),
-      hlavickyPct: Number(p['Aerial duels won %'] || 0),
-      ziskyPAdj: Number(p['PAdj Interceptions'] || 0)
+      ...base,
+      jeBrankar: true,
+      saveRatePct: safeVal(p, ['Save rate %_GK', 'Save rate, %_GK', 'Save rate %', 'Save rate, %'], 1),
+      zabraneneGoly90: prev,
+      vybehy90: safeVal(p, ['Exits per 90_GK', 'Exits per 90'], 2),
+      strelyProtiCelkem: safeVal(p, ['Shots against_GK', 'Shots against'], 0),
+      prihrPct: safeVal(p, ['Accurate passes %', 'Accurate passes, %'], 1)
     };
-  });
+  }
+
+  return {
+    ...base,
+    jeBrankar: false,
+    goly: safeVal(p, ['Goals'], 0),
+    xG90: safeVal(p, ['xG per 90'], 2),
+    xA90: safeVal(p, ['xA per 90'], 2),
+    vapno90: safeVal(p, ['Touches in box per 90'], 2),
+    progrPrihr90: safeVal(p, ['Progressive passes per 90'], 2),
+    finTretina90: safeVal(p, ['Passes to final third per 90'], 2),
+    vyvezeni90: safeVal(p, ['Progressive runs per 90'], 2),
+    prihrPct: safeVal(p, ['Accurate passes %', 'Accurate passes, %'], 1),
+    obrSoubojePct: safeVal(p, ['Defensive duels won %', 'Defensive duels won, %'], 1),
+    hlavickyPct: safeVal(p, ['Aerial duels won %', 'Aerial duels won, %'], 1),
+    ziskyPAdj: safeVal(p, ['PAdj Interceptions'], 2)
+  };
+});
 
   const lengthRule = lengthKey === 'short'
     ? `DÉLKA A STRUKTURA: Stručná verze pro rychlé přečtení před tréninkem nebo do WhatsAppu. Ignoruj více sekcí a napiš jen jednu sekci:\n\n### Shrnutí v 5 bodech\nPřesně 5 stručných, konkrétních odrážek (každá 1–2 věty opřené o data), které zachytí hlavní smysl zvoleného pohledu (${angleCfg.label}).`
@@ -419,7 +451,9 @@ ZLATÁ PRAVIDLA:
 2. Používej přesné kódy v hranatých závorkách ([T1], [P1], [P2]…). Nikdy je neskloňuj ani neměň (piš např. "u hráče [P1]", "tým [T1]").
 3. ZÁKAZ poučování a dogmatických soudů: Nikdy nepiš "hráč neumí", "je slabý", "tým selhává" ani "trenér by měl". Mluv o rozvojovém prostoru, herní roli a věcech k ověření na videu. Data jsou vždy jen jeden z dílků skládačky vedle očí trenéra.
 4. Pokud má hráč rating: null (ratingPoznamka: pod 300 min), neznamená to slabý výkon ani chybu — jen se mu rating kvůli menší minutáži zatím nepočítá.
-5. Překládej čísla do normální fotbalové češtiny.
+5. Překládej čísla do fotbalové češtiny.
+6. U hráčů s malyVzorekMinut: true (pod 350 min) zmiň menší vzorek minut a ber jejich per-90 čísla s rezervou. Hráče s jeBrankar: true hodnoť jen podle brankářských metrik, nesrovnávej je v xG/gólech s hráči v poli.
+7. V textu nepoužívej oddělovače --- ani jiné vodorovné čáry. Pokud porovnáváš bez ligových průměrů, zdůrazni, že jde o srovnání uvnitř vlastního kádru (ne celé ligy).
 
 ${lengthRule}`;
 
@@ -637,8 +671,8 @@ const mins = Number(slot.minutes) || 0;
   return obj;
   });
 const ratingRule = includeRatings
-    ? ' Pokud má ratingPoznamka, zmiň, že pod 300 min se rating záměrně nepočítá.'
-    : ' Nepoužívej pojem rating ani celkovou číselnou známku hráče (ani nezmiňuj, že chybí).';
+  ? ' Pokud má ratingPoznamka, zmiň, že pod 300 min se rating záměrně nepočítá. Rating se vždy počítá vůči přesné podskupině postu (CB/FB/CM/AMW/CF/GK), zatímco percentily vycházejí ze zvoleného filtru.'
+  : ' Nepoužívej pojem rating ani celkovou číselnou známku hráče (ani nezmiňuj, že chybí).';
   // 2. SPOLEČNÁ PRAVIDLA TÓNU (diplomacie + překlad do lidštiny + respekt k filtru)
   const baseRules = `Jsi respektovaný fotbalový analytik v mládežnickém klubu extrémně zaměřeném na rozvoj hráčů. Píšeš česky pro trenéry a vedení, kteří se s daty učí pracovat.
 ZLATÁ PRAVIDLA:
@@ -646,7 +680,8 @@ ZLATÁ PRAVIDLA:
 2. Používej přesné kódy v hranatých závorkách ([P1], případně [P2]). Nikdy je neskloňuj ani neměň (piš např. "u hráče [P1]", "profil hráče [P2]").
 3. ZÁKAZ poučování a dogmatických soudů: Nikdy nepiš "hráč neumí", "je slabý" nebo "trenér by měl". Místo toho mluv o rozvojovém prostoru, herní roli a věcech k ověření na videu. Data jsou vždy jen doplněk k očím trenéra.
 4. Překládej čísla do normální fotbalové řeči (když zmíníš percentil nebo metriku, hned vysvětli, co to znamená na hřišti) a vždy ber v úvahu, vůči jaké skupině jsou percentily spočítány (${refLabel}, min. ${refMinMins} min) — nepiš "proti celé lize", pokud jde o zúženou skupinu.
-5. Pokud má hráč v datech malyVzorekMinut: true, jemně na začátku ještě před prvním nadpisem ### upozorni, že jde o menší vzorek minut a čísla je potřeba brát s rezervou.${ratingRule}`;
+5. Pokud má hráč v datech malyVzorekMinut: true, jemně na začátku ještě před prvním nadpisem ### upozorni, že jde o menší vzorek minut a čísla je potřeba brát s rezervou.${ratingRule}.
+6. U brankářů vyjadřuje percentil u "Obdr. góly / 90" už obrácenou hodnotu (vyšší percentil = méně obdržených gólů). Metriky "Střely proti/90" a "xGA / 90" měří objem práce, kterému brankář čelí (ne kvalitu zákroků ani kvalitu obrany). V textu nepoužívej oddělovače ---.`;
 
   let systemInstruction = '';
   let prompt = '';
@@ -731,7 +766,7 @@ Kde má čísla nižší — formulováno čistě jako věcný podnět, co stoj�
   }
 }
 // =========================================================
-// js/opponent-ai.js – Taktický AI chat pro záložku Soupeř (BETA)
+// C) TAKTICKÝ AI CHAT PRO ZÁLOŽKU SOUPEŘ (BETA – Robustní v2)
 // =========================================================
 
 const OPP_CONCEPT_NAMES = {
@@ -745,11 +780,118 @@ const OPP_CONCEPT_NAMES = {
   "8": "Gegenpressing a okamžitý zisk"
 };
 
+// Explicitní směr (higher = více je lépe, lower = méně je lépe, style = styl/objem bez automatického "lepší/horší")
+// + poznámka k vlastnictví akce, aby model nezaměnil vlastní rohy/protiútoky za inkasované.
+const OPP_METRIC_META = {
+  // 1 – Přímočarost a postup vpřed
+  "Progressive passes":           { dir: 'style',  note: 'celkový počet vlastních progresivních přihrávek (pokusy), úspěšnost je zvlášť v %' },
+  "Progressive passes%":          { dir: 'higher', note: 'úspěšnost vlastních progresivních přihrávek' },
+  "Forward passes":               { dir: 'style',  note: 'celkový počet vlastních přihrávek vpřed' },
+  "Forward passes%":              { dir: 'higher' },
+  "Passes to final third":        { dir: 'higher', note: 'vlastní přihrávky do finální třetiny' },
+  "Passes to final third%":       { dir: 'higher' },
+  "Smart passes":                 { dir: 'higher', note: 'vlastní chytré/průnikové přihrávky' },
+  "Smart passes%":                { dir: 'higher' },
+  "Deep completed passes":        { dir: 'higher', note: 'vlastní zkompletované přihrávky hluboko' },
+  "Average pass length":          { dir: 'style',  note: 'styl: kratší kombinace vs. přímější hra' },
+
+  // 2 – Odvaha a hrozba kolem boxu
+  "Penalty area entries":         { dir: 'higher', note: 'vlastní vstupy do soupeřova vápna' },
+  "Penalty area entries_runs":    { dir: 'higher', note: 'vlastní náběhy do soupeřova vápna (ne inkasované)' },
+  "Penalty area entries_crosses": { dir: 'style',  note: 'vlastní vstupy do vápna přes centry' },
+  "Touches in penalty area":      { dir: 'higher', note: 'vlastní dotyky v soupeřově vápně' },
+  "Offensive duels":              { dir: 'style',  note: 'počet vlastních ofenzivních soubojů' },
+  "Offensive duels%":             { dir: 'higher', note: 'úspěšnost vlastních ofenzivních soubojů' },
+  "Crosses":                      { dir: 'style',  note: 'počet vlastních centrů (styl útoku)' },
+  "Crosses%":                     { dir: 'higher' },
+  "Deep completed crosses":       { dir: 'higher' },
+  "Positional attacks":           { dir: 'style',  note: 'počet vlastních postupných útoků' },
+  "Positional attacks%":          { dir: 'higher' },
+
+  // 3 – Efektivita a zakončení
+  "xG":                           { dir: 'higher', note: 'vlastní očekávané góly na zápas' },
+  "Shots":                        { dir: 'higher', note: 'vlastní střely na zápas' },
+  "On target":                    { dir: 'higher', note: 'vlastní střely na branku' },
+  "Shots on target%":             { dir: 'higher' },
+  "Goals":                        { dir: 'higher', note: 'vstřelené góly' },
+  "Shotsfromoutside":             { dir: 'style',  note: 'počet vlastních střel z dálky' },
+  "Shotsfromoutside%":            { dir: 'style',  note: 'přesnost/podíl vlastních střel z dálky' },
+  "Average shot distance":        { dir: 'style',  note: 'průměrná vzdálenost vlastních střel (m)' },
+  "xGA":                          { dir: 'lower',  note: 'očekávané INKASOVANÉ góly — NIŽŠÍ číslo znamená LEPŠÍ obranu' },
+
+  // 4 & 8 – Aktivní obrana, presing, gegenpressing
+  "PPDA":                         { dir: 'lower',  note: 'intenzita presinku bez míče při soupeřově rozehrávce — NIŽŠÍ číslo = intenzivnější presink' },
+  "HighRecoveries":               { dir: 'higher', note: 'vlastní zisky míče vysoko na hřišti' },
+  "Defensive duels":              { dir: 'style',  note: 'objem defenzivních soubojů (závisí i na držení míče)' },
+  "Defensive duels%":             { dir: 'higher', note: 'úspěšnost vlastních defenzivních soubojů' },
+  "Interceptions":                { dir: 'higher', note: 'týmový počet zachycených přihrávek' },
+  "Aerial duels":                 { dir: 'style' },
+  "Aerial duels%":                { dir: 'higher' },
+  "Shots against_ontarget":       { dir: 'lower',  note: 'střely soupeřů na branku týmu [SOUPEŘ] — nižší je lepší' },
+  "Shots against":                { dir: 'lower',  note: 'střely soupeřů proti týmu [SOUPEŘ] — nižší je lepší' },
+  "Goals against":                { dir: 'lower',  note: 'inkasované góly — nižší je lepší' },
+  "Fouls":                        { dir: 'lower',  note: 'spáchané fauly' },
+
+  // 5 – Přepínání po zisku a ztrátě
+  "Recoveries":                   { dir: 'style',  note: 'celkové zisky míče (objem)' },
+  "LowRecoveries":                { dir: 'style',  note: 'zisky míče nízko u vlastního vápna' },
+  "MediumRecoveries":             { dir: 'style',  note: 'zisky míče ve středu hřiště' },
+  "Losses":                       { dir: 'lower',  note: 'celkové ztráty míče — nižší je lepší' },
+  "LowLosses":                    { dir: 'lower',  note: 'ztráty míče hluboko na vlastní polovině — nižší je lepší' },
+  "MediumLosses":                 { dir: 'lower',  note: 'ztráty míče ve středu hřiště — nižší je lepší' },
+  "HighLosses":                   { dir: 'lower',  note: 'ztráty míče vysoko na útočné polovině' },
+  "Counterattacks":               { dir: 'style',  note: 'vlastní protiútoky týmu [SOUPEŘ] (NE inkasované protiútoky!)' },
+  "Counterattacks%":              { dir: 'higher', note: 'úspěšnost zakončení vlastních protiútoků' },
+  "Average passes per possession":{ dir: 'style',  note: 'styl: kratší vs. delší držení míče' },
+
+  // 6 – Hernost a kontrola míče
+  "Possession %":                 { dir: 'style',  note: 'styl: držení míče v %' },
+  "Passes":                       { dir: 'style',  note: 'objem vlastních přihrávek' },
+  "Passes%":                      { dir: 'higher', note: 'celková úspěšnost přihrávek' },
+  "Match tempo":                  { dir: 'style',  note: 'počet přihrávek za minutu' },
+  "Lateral passes":               { dir: 'style' },
+  "Lateral passes%":              { dir: 'higher' },
+  "Long passes":                  { dir: 'style',  note: 'počet dlouhých přihrávek' },
+  "Long passes%":                 { dir: 'higher', note: 'úspěšnost dlouhých přihrávek' },
+  "Long pass%":                   { dir: 'style',  note: 'podíl dlouhých přihrávek ze všech' },
+  "Back passes":                  { dir: 'style' },
+  "Back passes%":                 { dir: 'higher' },
+  "Clearances":                   { dir: 'style',  note: 'odkopy (styl/tlak)' },
+
+  // 7 – Standardní situace (POZOR: vše jsou vlastní standardky!)
+  "Set pieces":                   { dir: 'style',  note: 'vlastní standardní situace (NE inkasované)' },
+  "Set pieces%":                  { dir: 'higher', note: 'zakončení vlastních standardních situací' },
+  "Corners":                      { dir: 'style',  note: 'vlastní zahrávané rohy (NE rohy proti!)' },
+  "Corners%":                     { dir: 'higher', note: 'zakončení vlastních rohů' },
+  "Free kicks":                   { dir: 'style',  note: 'vlastní volné kopy (NE proti!)' },
+  "Free kicks%":                  { dir: 'higher', note: 'zakončení vlastních volných kopů' },
+  "Penalties":                    { dir: 'style',  note: 'vlastní zahrávané penalty' },
+  "Penalties%":                   { dir: 'higher', note: 'úspěšnost vlastních penalt' },
+  "Throw ins":                    { dir: 'style',  note: 'vlastní vhazování' },
+  "Throw ins%":                   { dir: 'higher', note: 'úspěšnost vlastních vhazování' }
+};
+const OPP_SKIP_SIGNALS = new Set([
+  'Throw ins', 'Throw ins%',
+  'Back passes', 'Back passes%',
+  'Lateral passes', 'Lateral passes%',
+  'Long passes%', 'Counterattacks%',
+  'Shots on target%', 'Passes to final third%',
+  'Penalties', 'Penalties%',
+  'Free kicks', 'Free kicks%',
+  'Offensive duels', 'Defensive duels', 'Aerial duels'
+]);
+
+const OPP_STOPWORDS = new Set([
+  'praha', 'brno', 'ostrava', 'plzen', 'plzeň', 'ceske', 'české', 'budejovice',
+  'budějovice', 'hradec', 'kralove', 'králové', 'mlada', 'mladá', 'boleslav',
+  'usti', 'ústí', 'ceska', 'česká', 'fotbal', 'club', 'sport', 'united'
+]);
+
 const OPP_CHAT_STATE = {
   opponent: '',
   sampleKey: '',
-  messages: [], // { role: 'user' | 'model', rawText: string, displayText?: string, modelError?: boolean }
-  nameMap: {},  // { '[SOUPEŘ]': { label, cls }, '[H1]': { label, cls }, ... }
+  messages: [],
+  nameMap: {},
   isLoading: false
 };
 
@@ -784,6 +926,39 @@ function oppAiGetMatchValue(m, col) {
   return NaN;
 }
 
+function oppBuildVerdict(oppVal, lgMean, lgStd, dir, col) {
+  if (oppVal === null || isNaN(oppVal) || lgMean === null || isNaN(lgMean)) {
+    return { text: 'bez dat', zDir: 0, bucket: 'none' };
+  }
+  if (!lgStd || lgStd < 1e-6) {
+    return { text: 'shodné s ligovým průměrem', zDir: 0, bucket: 'avg' };
+  }
+
+  const rawZ = (oppVal - lgMean) / lgStd;
+  const zDir = dir === 'lower' ? -rawZ : rawZ;
+  const diff = oppVal - lgMean;
+  const unit = col.includes('%') ? ' p.b.' : '';
+  const diffStr = `${diff >= 0 ? '+' : ''}${col.includes('%') ? diff.toFixed(1) : diff.toFixed(2)}${unit}`;
+  const minRealDiff = col.includes('%') ? 2.5 : 0;
+if (Math.abs(diff) < minRealDiff) {
+  return { text: `ligový průměr / v normě (${diffStr}, malý rozdíl)`, zDir, bucket: 'avg' };
+}
+
+  if (dir === 'style') {
+    if (rawZ >= 0.75) return { text: `styl: výrazně VYŠŠÍ než liga (${diffStr})`, zDir: rawZ, bucket: 'style_high' };
+    if (rawZ >= 0.40) return { text: `styl: mírně vyšší než liga (${diffStr})`, zDir: rawZ, bucket: 'style_mid' };
+    if (rawZ <= -0.75) return { text: `styl: výrazně NIŽŠÍ než liga (${diffStr})`, zDir: rawZ, bucket: 'style_low' };
+    if (rawZ <= -0.40) return { text: `styl: mírně nižší než liga (${diffStr})`, zDir: rawZ, bucket: 'style_mid' };
+    return { text: `styl: kolem ligového průměru (${diffStr})`, zDir: rawZ, bucket: 'avg' };
+  }
+
+  if (zDir >= 1.05) return { text: `výrazně LEPŠÍ než liga (${diffStr})`, zDir, bucket: 'strong' };
+  if (zDir >= 0.60) return { text: `mírně LEPŠÍ než liga (${diffStr})`, zDir, bucket: 'good' };
+  if (zDir <= -1.05) return { text: `výrazně HORŠÍ než liga (${diffStr})`, zDir, bucket: 'weak' };
+  if (zDir <= -0.60) return { text: `mírně HORŠÍ než liga (${diffStr})`, zDir, bucket: 'below' };
+  return { text: `ligový průměr / v normě (${diffStr}, malý rozdíl)`, zDir, bucket: 'avg' };
+}
+
 function buildOpponentLeagueStandings() {
   const teams = {};
   if (typeof getFacrKody === 'function') {
@@ -797,8 +972,8 @@ function buildOpponentLeagueStandings() {
     const homeName = getTeamName(m['Home']);
     const awayName = getTeamName(m['Away']);
     const [hgStr, agStr] = String(m['Score']).split('(')[0].replace(/[^\d:]/g, '').split(':');
-    const hg = parseInt(hgStr);
-    const ag = parseInt(agStr);
+    const hg = parseInt(hgStr, 10);
+    const ag = parseInt(agStr, 10);
     if (isNaN(hg) || isNaN(ag)) return;
 
     if (!teams[homeName]) teams[homeName] = { pts: 0, gf: 0, ga: 0, w: 0, d: 0, l: 0, z: 0 };
@@ -823,6 +998,8 @@ function buildOpponentLeagueStandings() {
       zapasy: s.z,
       bilance_VRP: `${s.w}-${s.d}-${s.l}`,
       skore: `${s.gf}:${s.ga}`,
+      goly_na_zapas: Number((s.gf / s.z).toFixed(2)),
+      inkasovane_na_zapas: Number((s.ga / s.z).toFixed(2)),
       body: s.pts,
       ppg: Number((s.pts / s.z).toFixed(2))
     };
@@ -846,6 +1023,7 @@ function buildOpponentAiContext(opp) {
   });
   const allOppWyscout = (ALL_MATCHES || []).filter(m => m.team === opp);
   const oppMatches = (MATCHES || []).filter(m => m.team === opp);
+  const fullSchedOpp = getFullTeamSchedule(opp);
 
   // 2. Doma vs. venku (z aktuálního vzorku MATCHES)
   const calcSplit = (isHomeVal) => {
@@ -878,57 +1056,119 @@ function buildOpponentAiContext(opp) {
     .map(([nazev, v]) => ({
       formace: nazev,
       zapasy: v.c,
+      malyVzorek: v.c < 3,
       xG: Number((v.xg / v.c).toFixed(2)),
       xGA: Number((v.xga / v.c).toFixed(2)),
       ppda: Number((v.ppda / v.c).toFixed(1))
     }))
     .sort((a, b) => b.zapasy - a.zapasy);
 
-  // 4. Posledních 6 zápasů (bez cizích názvů klubů)
-  const posledniZapasy = getFullTeamSchedule(opp).slice(0, 6).map(m => {
+  // 4. Posledních 6 zápasů + oddělené vzájemné zápasy (z celé sezony, jednoznačná perspektiva!)
+  const posledniZapasy = fullSchedOpp.slice(0, 6).map(m => {
     const rawScheme = m['Scheme'] || m['Formation'] || '-';
     const obj = {
       datum: m.date || '-',
-      kde: m.isHome ? 'Doma' : 'Venku',
-      vysledek: m.goals > m.goalsAgainst ? 'V' : (m.goals < m.goalsAgainst ? 'P' : 'R'),
-      skore: `${m.goals}:${m.goalsAgainst}`,
+      kde_hral_souper: m.isHome ? 'Doma' : 'Venku',
+      vysledek_pro_souper: m.goals > m.goalsAgainst ? 'V' : (m.goals < m.goalsAgainst ? 'P' : 'R'),
+      goly_souper: m.goals,
+      goly_proti: m.goalsAgainst,
       maWyscout: Boolean(m.hasWyscout)
     };
-    if (m.opponent === myTeam) obj.poznamka = 'vzájemný zápas proti [NÁŠ TÝM]';
+    if (m.opponent === myTeam) obj.proti = '[NÁŠ TÝM]';
     if (m.hasWyscout) {
       obj.formace = rawScheme !== '-' ? String(rawScheme).split('(')[0].trim() : '-';
-      obj.xG = Number((Number(m.xg) || 0).toFixed(2));
-      obj.xGA = Number((Number(m.xga) || 0).toFixed(2));
-      obj.ppda = Number((Number(m.ppda) || 0).toFixed(1));
+      obj.xG_souper = Number((Number(m.xg) || 0).toFixed(2));
+      obj.xGA_souper = Number((Number(m.xga) || 0).toFixed(2));
+      obj.ppda_souper = Number((Number(m.ppda) || 0).toFixed(1));
     }
     return obj;
   });
 
-  // 5. Všech 8 složek KONCEPCE: [SOUPEŘ] vs. [NÁŠ TÝM] vs. průměr ligy
+  const vzajemneZapasy = fullSchedOpp
+    .filter(m => myTeam && m.opponent === myTeam)
+    .map(m => {
+      const base = {
+        datum: m.date || '-',
+        kde_hral_souper: m.isHome ? 'Doma' : 'Venku',
+        vysledek_pro_souper: m.goals > m.goalsAgainst ? 'V' : (m.goals < m.goalsAgainst ? 'P' : 'R'),
+        goly_souper: m.goals,
+        goly_nas_tym: m.goalsAgainst
+      };
+      if (m.hasWyscout) {
+        base.xG_souper = Number((Number(m.xg) || 0).toFixed(2));
+        base.xG_nas_tym = Number((Number(m.xga) || 0).toFixed(2));
+        base.shrnuti_pohled_souper = `[SOUPEŘ] ${m.goals}:${m.goalsAgainst} [NÁŠ TÝM], xG ${base.xG_souper} : ${base.xG_nas_tym}`;
+      } else {
+        base.shrnuti_pohled_souper = `[SOUPEŘ] ${m.goals}:${m.goalsAgainst} [NÁŠ TÝM] (bez Wyscout xG)`;
+      }
+      return base;
+    });
+
+  // 5. Všech 8 složek KONCEPCE s předpočítanými z-skóre a slovními verdikty
   const koncepcePorovnani = {};
+  const strongSignals = [];
+  const weakSignals = [];
+  const styleSignals = [];
+  const seenKeys = new Set();
+
   Object.entries(KONCEPCE || {}).forEach(([k, cols]) => {
     const catName = OPP_CONCEPT_NAMES[k] || k;
     koncepcePorovnani[catName] = cols.map(col => {
-      let oppS = 0, oppC = 0, myS = 0, myC = 0, lgS = 0, lgC = 0;
+      const byTeam = {};
       (MATCHES || []).forEach(m => {
+        if (!m.team) return;
         const v = oppAiGetMatchValue(m, col);
-        if (!isNaN(v)) {
-          lgS += v; lgC++;
-          if (m.team === opp) { oppS += v; oppC++; }
-          if (m.team === myTeam) { myS += v; myC++; }
-        }
+        if (isNaN(v)) return;
+        if (!byTeam[m.team]) byTeam[m.team] = { s: 0, c: 0 };
+        byTeam[m.team].s += v;
+        byTeam[m.team].c++;
       });
-      return {
+
+      const teamAvgs = Object.values(byTeam).map(d => d.s / d.c);
+      const oppRaw = byTeam[opp] ? byTeam[opp].s / byTeam[opp].c : null;
+      const myRaw = byTeam[myTeam] ? byTeam[myTeam].s / byTeam[myTeam].c : null;
+      const lgMean = teamAvgs.length ? teamAvgs.reduce((a, b) => a + b, 0) / teamAvgs.length : null;
+      const lgStd = teamAvgs.length >= 3
+        ? Math.sqrt(teamAvgs.reduce((a, b) => a + Math.pow(b - lgMean, 2), 0) / teamAvgs.length)
+        : 0;
+
+      const meta = OPP_METRIC_META[col] || { dir: 'style' };
+      const verdict = oppBuildVerdict(oppRaw, lgMean, lgStd, meta.dir, col);
+
+      const entry = {
         metrika: t(col),
-        souper: oppC ? oppAiFormatNumber(oppS / oppC, col) : null,
-        nasTym: myC ? oppAiFormatNumber(myS / myC, col) : null,
-        liga: lgC ? oppAiFormatNumber(lgS / lgC, col) : null
+        souper: oppAiFormatNumber(oppRaw, col),
+        nasTym: oppAiFormatNumber(myRaw, col),
+        liga: oppAiFormatNumber(lgMean, col),
+        verdikt_vs_liga: verdict.text
       };
+      if (meta.dir === 'lower') entry.smer = 'méně je lépe';
+      if (meta.note) entry.co_to_meri = meta.note;
+
+      // Automatické vytažení nejsilnějších / nejslabších / stylových odchylek (bez duplicit mezi sekcemi)
+ if (!seenKeys.has(col) && !OPP_SKIP_SIGNALS.has(col) && oppRaw !== null && lgStd > 0) {
+        seenKeys.add(col);
+        const brief = `${t(col)}: [SOUPEŘ] ${entry.souper} vs. liga ${entry.liga} ([NÁŠ TÝM] ${entry.nasTym ?? '-'}) — ${verdict.text}`;
+        if (verdict.bucket === 'strong' || verdict.bucket === 'good') {
+          strongSignals.push({ z: verdict.zDir, text: brief });
+        } else if (verdict.bucket === 'weak' || verdict.bucket === 'below') {
+          weakSignals.push({ z: verdict.zDir, text: brief });
+        } else if (verdict.bucket === 'style_high' || verdict.bucket === 'style_low') {
+          styleSignals.push({ z: Math.abs(verdict.zDir), text: brief });
+        }
+      }
+
+      return entry;
     });
   });
 
-  // 6. Anonymizovaní klíčoví hráči a exekutoři standardek
+  strongSignals.sort((a, b) => b.z - a.z);
+  weakSignals.sort((a, b) => a.z - b.z);
+  styleSignals.sort((a, b) => b.z - a.z);
+
+  // 6. Anonymizovaní klíčoví hráči a exekutoři standardek (s filtrem kategorie!)
   const teamPlayers = (PLAYERS_DATA || []).filter(p => {
+    if (typeof matchesCurrentCategory === 'function' && !matchesCurrentCategory(p)) return false;
     const pTeam = String(p['Team'] || p['Team within selected timeframe'] || p['team'] || '').trim();
     return pTeam === opp.trim();
   });
@@ -975,14 +1215,19 @@ function buildOpponentAiContext(opp) {
   const topDefs = [...teamPlayers].filter(p => getLine(p) === 'DEF').sort(byRating).slice(0, 3);
   const topGKs = [...teamPlayers].filter(p => getLine(p) === 'GK').sort(byRating).slice(0, 2);
 
-  const packPlayer = (p, role, extra) => ({
-    id: registerPlayer(p),
-    role,
-    post: p.Position || p.Pozice || '-',
-    minuty: getMins(p),
-    rating: p.rating != null ? Number(p.rating.toFixed(1)) : null,
-    ...extra
-  });
+  const packPlayer = (p, role, extra) => {
+    const mins = getMins(p);
+    return {
+      id: registerPlayer(p),
+      role,
+      post: p.Position || p.Pozice || '-',
+      minuty: mins,
+      zapasy: parseInt(p['Matches played'] || p['Matches']) || 0,
+      malyVzorekMinut: mins < 350,
+      rating: p.rating != null ? Number(p.rating.toFixed(1)) : null,
+      ...extra
+    };
+  };
 
   const spEligible = teamPlayers.filter(p => getMins(p) >= 300);
   const formatSp = (arr, key, label) => arr.map(p => ({
@@ -1004,18 +1249,24 @@ function buildOpponentAiContext(opp) {
       progrPrihr90: Number(num(p, ['Progressive passes per 90']).toFixed(2)),
       vyvezeni90: Number(num(p, ['Progressive runs per 90']).toFixed(2))
     })),
-    obranci: topDefs.map(p => packPlayer(p, 'Obránce', {
-      obrSoubojePct: Math.round(num(p, ['Defensive duels won %'])),
-      hlavickyPct: Math.round(num(p, ['Aerial duels won %'])),
-      progrPrihr90: Number(num(p, ['Progressive passes per 90']).toFixed(2))
-    })),
+    obranci: topDefs.map(p => {
+      const defType = p.ratingGroup === 'CB'
+        ? 'Stoper (CB) — neoznačuj za wingbeka'
+        : (p.ratingGroup === 'FB' ? 'Krajní obránce (FB)' : 'Obránce');
+      return packPlayer(p, defType, {
+        obrSoubojePct: Math.round(num(p, ['Defensive duels won %', 'Defensive duels won, %'])),
+        hlavickyPct: Math.round(num(p, ['Aerial duels won %', 'Aerial duels won, %'])),
+        progrPrihr90: Number(num(p, ['Progressive passes per 90']).toFixed(2))
+      });
+    }),
     brankari: topGKs.map(p => {
       let prev = num(p, ['Prevented goals per 90_GK', 'Prevented goals per 90']);
       if (Math.abs(prev) > 10) prev = prev / 1000;
       return packPlayer(p, 'Brankář', {
         saveRatePct: Math.round(num(p, ['Save rate %_GK', 'Save rate, %_GK', 'Save rate %', 'Save rate, %'])),
         zabraneneGoly90: Number(prev.toFixed(2)),
-        vybehy90: Number(num(p, ['Exits per 90_GK', 'Exits per 90']).toFixed(2))
+        vybehy90: Number(num(p, ['Exits per 90_GK', 'Exits per 90']).toFixed(2)),
+        strelyProtiCelkem: Math.round(num(p, ['Shots against_GK', 'Shots against']))
       });
     }),
     exekutoriStandardek: {
@@ -1039,26 +1290,47 @@ function buildOpponentAiContext(opp) {
         zapasySWyscoutCelkem: allOppWyscout.length,
         zapasyVAktualnimVzorku: oppMatches.length
       },
+      hlavni_odchylky_souper_predpocitano_v_JS: {
+        silne_stranky_vs_liga: strongSignals.slice(0, 5).map(x => x.text),
+        slabe_stranky_vs_liga: weakSignals.slice(0, 5).map(x => x.text),
+        stylove_rysy_vs_liga: styleSignals.slice(0, 5).map(x => x.text),
+        slabe_stranky_vs_liga: weakSignals.length
+  ? weakSignals.slice(0, 5).map(x => x.text)
+  : ['Žádná výrazná týmová slabina nad hranicí šumu — nevymýšlej ji z drobností ani z autů.'],
+      },
       domaVsVenku: {
         doma: calcSplit(1),
         venku: calcSplit(0)
       },
       vyuzivaneFormaceCelosezonni: formace,
+      formacePoznamka: 'Formace jsou štítky Wyscoutu po zápasech; samotný počet formací neznamená nestabilitu základní sestavy.',
+      vzajemneZapasyLetos: vzajemneZapasy,
       poslednich6Zapasu: posledniZapasy,
       koncepcePorovnaniVsLigaANasTym: koncepcePorovnani,
-      klicoviHraciAStandardky: hracskaData
+      klicoviHraciAStandardky: hracskaData,
+      neexistujici_data_nevymyslet: [
+        'rohy proti týmu [SOUPEŘ] (počet rohů, kterým čelí)',
+        'inkasované góly ze standardních situací',
+        'inkasované protiútoky nebo inkasované náběhy do vápna',
+        'základní sestavy po zápasech a přesná role na hřišti mimo uvedený post',
+        'přesný směr rozehrávky a chování za různého skóre'
+      ]
     }
   };
 }
 
 function redactUserQuestion(text, nameMap) {
   let cleaned = String(text || '');
-  // Zamaskování názvů obou klubů a případných doslovně napsaných příjmení klíčových hráčů
   Object.entries(nameMap).forEach(([token, info]) => {
     const label = String(info.label || '').trim();
     if (!label || label.length < 3) return;
-    const parts = token.startsWith('[H') ? [label, label.split(' ').slice(-1)[0]] : [label];
-    parts.forEach(part => {
+    let parts = [];
+    if (token.startsWith('[H')) {
+      parts = [label, label.split(/\s+/).slice(-1)[0]];
+    } else {
+      parts = [label, ...label.split(/\s+/).filter(w => w.length >= 4 && !OPP_STOPWORDS.has(w.toLowerCase()))];
+    }
+    [...new Set(parts)].forEach(part => {
       if (part && part.length >= 4) {
         const escaped = part.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
         cleaned = cleaned.replace(new RegExp(escaped, 'gi'), token);
@@ -1070,11 +1342,15 @@ function redactUserQuestion(text, nameMap) {
 
 function formatOppAiMessage(rawText, nameMap) {
   let html = oppAiEscapeHtml(rawText)
-    .replace(/^### (.*)$/gm, '<h4 class="font-black text-gray-900 uppercase text-[11px] tracking-wider mt-3 mb-1 border-b border-gray-200 pb-0.5">$1</h4>')
+    .replace(/^\s*([-*_])\1{2,}\s*$/gm, '___OPP_HR___')
+    .replace(/^\s*#{2,4}\s+(.*)$/gm, '___OPP_H4_START___$1___OPP_H4_END___')
     .replace(/\*\*(.*?)\*\*/g, '<strong>$1</strong>')
-    .replace(/^\* (.*)$/gm, '• $1')
-    .replace(/^- (.*)$/gm, '• $1')
-    .replace(/\n/g, '<br>');
+    .replace(/^\s*[-*•]\s+(.*)$/gm, '• $1')
+    .replace(/\n{2,}/g, '\n')
+    .replace(/\n/g, '<br>')
+    .replace(/(<br>)*___OPP_HR___(<br>)*/g, '<hr class="border-t border-slate-200 my-2.5">')
+    .replace(/(<br>)*___OPP_H4_START___(.*?)___OPP_H4_END___(<br>)*/g,
+      '<h4 class="font-black text-gray-900 uppercase text-[11px] tracking-wider mt-3 mb-1.5 border-b border-gray-200 pb-0.5">$2</h4>');
 
   Object.entries(nameMap).forEach(([token, info]) => {
     html = html.replaceAll(token, `<span class="${info.cls}">${oppAiEscapeHtml(info.label)}</span>`);
@@ -1110,7 +1386,6 @@ window.syncOpponentAiPanel = function(opp) {
     return;
   }
 
-  // Při změně soupeře nebo přepínače "Posledních 5 kol" resetujeme vlákno
   if (OPP_CHAT_STATE.opponent !== opp || OPP_CHAT_STATE.sampleKey !== sampleKey) {
     OPP_CHAT_STATE.opponent = opp;
     OPP_CHAT_STATE.sampleKey = sampleKey;
@@ -1134,20 +1409,10 @@ window.resetOpponentChat = function() {
 window.copyOpponentAiReply = async function(idx, btnEl) {
   const msg = OPP_CHAT_STATE.messages[idx];
   if (!msg) return;
-  let plain = msg.rawText;
-  Object.entries(OPP_CHAT_STATE.nameMap).forEach(([token, info]) => {
-    plain = plain.replaceAll(token, info.label);
-  });
-  try {
-    await navigator.clipboard.writeText(plain);
-    if (btnEl) {
-      const old = btnEl.textContent;
-      btnEl.textContent = '✓ Zkopírováno';
-      setTimeout(() => { btnEl.textContent = old; }, 1600);
-    }
-  } catch (e) {
-    alert('Nepodařilo se zkopírovat text do schránky.');
-  }
+  const mapForCopy = Object.fromEntries(
+    Object.entries(OPP_CHAT_STATE.nameMap).map(([k, v]) => [k, v.label])
+  );
+  aiCopyPlainText(msg.rawText, mapForCopy, btnEl);
 };
 
 function renderOpponentChatMessages() {
@@ -1221,7 +1486,6 @@ window.sendOpponentChatMessage = async function() {
   const displayText = (input?.value || '').trim();
   if (!displayText) return;
 
-  // Sestavíme aktuální anonymizovaný datový balíček
   const { nameMap, contextData } = buildOpponentAiContext(OPP_CHAT_STATE.opponent);
   OPP_CHAT_STATE.nameMap = nameMap;
 
@@ -1229,20 +1493,24 @@ window.sendOpponentChatMessage = async function() {
   OPP_CHAT_STATE.messages.push({ role: 'user', rawText: redactedText, displayText });
   if (input) input.value = '';
 
-  // Převedeme historii do formátu Gemini API (posledních 10 validních zpráv bez chyb)
   const contents = OPP_CHAT_STATE.messages
     .filter(m => !m.modelError)
     .slice(-10)
     .map(m => ({ role: m.role, parts: [{ text: m.rawText }] }));
 
-  const systemInstruction = `Jsi šéfanalytik soupeře pro mládežnický fotbalový tým [NÁŠ TÝM]. Pomáháš trenérskému štábu s předzápasovou přípravou a hledáním taktických příležitostí proti týmu [SOUPEŘ]. Píšeš česky, přímočaře, prakticky a bez zbytečné omáčky.
+  const systemInstruction = `Jsi šéfanalytik soupeře pro mládežnický fotbalový tým [NÁŠ TÝM]. Pomáháš trenérskému štábu s předzápasovou přípravou proti týmu [SOUPEŘ]. Píšeš česky, přesně, věcně a bez omáčky.
 
-PRAVIDLA:
-1. Vycházej výhradně z dodaných dat níže. Pokud v datech něco není (např. směr rozehrávky, konkrétní video vzorec nebo chybějící hráčská data), otevřeně to řekni a navrhni, co si ověřit na videu.
-2. Používej výhradně přesné anonymizované kódy v hranatých závorkách ([SOUPEŘ], [NÁŠ TÝM], [H1], [H2]...). Nikdy je neskloňuj ani neměň (piš např. "tým [SOUPEŘ]", "proti týmu [SOUPEŘ]", "u hráče [H1]").
-3. Překládej čísla do konkrétního fotbalového chování na hřišti a vždy u klíčového tvrzení uveď oporu v číslech (i ve srovnání s průměrem ligy nebo s týmem [NÁŠ TÝM]).
-4. Pokud je počet zápasů s Wyscout daty nízký, stručně na to upozorni.
-5. Udržuj odpovědi svižné a strukturované (odrážky, krátké ### podnadpisy).
+ZÁVAZNÁ PRAVIDLA INTERPRETACE DAT (nikdy neporušuj):
+1. Řiď se vždy předpočítaným polem "verdikt_vs_liga" a blokem "hlavni_odchylky_souper_predpocitano_v_JS". Nikdy sám neotáčej, co je lepší a co horší — u metrik s "smer: méně je lépe" (např. xGA, PPDA, ztráty, střely proti, fauly) je NIŽŠÍ číslo LEPŠÍ.
+2. Pokud je u metriky "ligový průměr / v normě (malý rozdíl)", neoznačuj ji za slabinu ani zranitelnost. Zmiň ji nanejvýš jako průměr nebo srovnání vůči týmu [NÁŠ TÝM].
+3. Respektuj pole "co_to_meri" a "neexistujici_data_nevymyslet". Všechny týmové standardky (Corners, Free kicks, Set pieces), protiútoky (Counterattacks), náběhy do vápna i progresivní přihrávky měří VLASTNÍ hru týmu [SOUPEŘ], nikoli hru soupeřů proti němu. Nikdy nevymýšlej počty rohů proti ani inkasované góly ze standardek.
+4. Vždy porovnávej čísla s ligovým průměrem (pole "liga") a/nebo s týmem [NÁŠ TÝM] ("nasTym") — nikdy neříkej "vysoký počet ztrát" bez uvedení průměru ligy.
+5. U vzájemného zápasu opisuj přesně pořadí z pole "shrnuti_pohled_souper" (nebo oddělených polí goly_souper / goly_nas_tym a xG_souper / xG_nas_tym), nikdy neotáčej skóre vůči xG.
+6. U každého hráče i brankáře uveď odehrané minuty (u brankářů i strelyProtiCelkem). Pokud má "malyVzorekMinut: true", jasně napiš, že jde o malý vzorek minut a nedělej z něj silné taktické doporučení.
+7. Nikdy nenazývej hráče s rolí "Stoper (CB)" wingbekem (použij pouze post uvedený v datech). Nevyvozuj z počtu formací "nestabilitu sestavy".
+8. Používej výhradně přesné tokeny ([SOUPEŘ], [NÁŠ TÝM], [H1], [H2]...). Nikdy je neskloňuj (piš "u hráče [H1]", "proti týmu [SOUPEŘ]", "brankář [H2]").
+9. Formát: krátké ### podnadpisy a stručné odrážky. Nepoužívej oddělovače --- ani jiné vodorovné čáry. Na závěr stručně uveď, co z vytažených odchylek ověřit na videu.
+10. Pokud jsou slabiny proti lize slabé nebo prázdné, řekni to otevřeně („v týmových datech soupeř nemá výraznou defenzivní slabinu“) a místo tahání drobností se zaměř na konkrétní rozdíly: doma vs. venku, kontrast xG vs. skutečné góly u střelců (nadprodukce vs. objem), rozdíl mezi brankáři (jen při dostatku minut) a souboj s nejsilnějšími stránkami týmu [NÁŠ TÝM]. Nikdy nedoporučuj trestat metriku, ve které je [NÁŠ TÝM] horší než [SOUPEŘ].
 
 AKTUÁLNÍ ANONYMIZOVANÁ DATA O TÝMU [SOUPEŘ]:
 ${JSON.stringify(contextData)}`;
